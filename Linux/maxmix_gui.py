@@ -397,6 +397,9 @@ class MainWindow(QtWidgets.QMainWindow):
         bits = []
         if daemon.connected:
             bits.append(f"<b>connected</b> (firmware {daemon.firmware})")
+        elif daemon.blocked_by_pid is not None:
+            other = f"pid {daemon.blocked_by_pid}" if daemon.blocked_by_pid else "unknown pid"
+            bits.append(f"<b>another MaxMix daemon is running ({other})</b>: this one takes over when it exits")
         else:
             bits.append("<b>device not found</b>")
         bits.append("audio: " + ("ok" if daemon.audio.connected else "offline"))
@@ -432,6 +435,10 @@ def selftest():
     # the user's real ~/.config/maxmix/settings.json.
     config_dir = tempfile.mkdtemp(prefix="maxmix-selftest-config-")
     os.environ["XDG_CONFIG_HOME"] = config_dir
+    # A private lock file, so the worker daemon does not wait for a real
+    # daemon that may be running on this machine.
+    lock_dir = tempfile.mkdtemp(prefix="maxmix-selftest-lock-")
+    os.environ["MAXMIX_LOCK_FILE"] = os.path.join(lock_dir, "maxmixd.lock")
     app = QtWidgets.QApplication([])
 
     # A port that can never exist keeps the worker daemon off the real serial
@@ -518,6 +525,7 @@ def selftest():
 
     window.close()
     shutil.rmtree(config_dir, ignore_errors=True)
+    shutil.rmtree(lock_dir, ignore_errors=True)
     print("GUI SELFTEST PASSED")
     return 0
 

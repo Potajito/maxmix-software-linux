@@ -20,6 +20,7 @@
 # ---------------------------------------------------------------------------
 
 import argparse
+import fcntl
 import glob
 import json
 import logging
@@ -99,6 +100,21 @@ SLOT_CURRENT = 0
 SLOT_ALTERNATE = 1
 SLOT_PREVIOUS = 2
 SLOT_NEXT = 3
+
+# USB ids of the serial chips MaxMix boards use, as vendor -> products
+# (an empty set means any product). Keep in sync with the udev rule in
+# setup-permissions.sh.
+SERIAL_CHIP_IDS = {
+    "1a86": {"7523"},  # CH340 / CH341 (most common)
+    "0403": {"6001"},  # FTDI FT232 (older / genuine Nanos)
+    "2341": set(),     # Arduino native USB (Leonardo / Micro)
+    "03eb": set(),     # Atmel-based clones
+}
+
+# Failed connect attempts in a row that a chip must be "on the bus, but no
+# port" before the daemon reports it: right after a plug the port shows up a
+# moment after the chip itself.
+STALL_WARN_ATTEMPTS = 3
 
 # ---------------------------------------------------------------------------
 # Message packing helpers (byte-for-byte identical to the packed C structs in
@@ -480,6 +496,90 @@ class PulseAudioAdapter:
 
 
 # ---------------------------------------------------------------------------
+# Startup checks
+# ---------------------------------------------------------------------------
+
+
+def instance_lock_path():
+    """File whose flock makes this the only daemon of the user.
+
+    Override with MAXMIX_LOCK_FILE, e.g. to run one daemon per device when
+    two MaxMix units are connected.
+    """
+    override = os.environ.get("MAXMIX_LOCK_FILE")
+    if override:
+        return override
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not runtime or not os.path.isdir(runtime):
+        # No per-user runtime directory: /tmp, scoped by uid so that other
+        # users cannot block us.
+        runtime = tempfile.gettempdir()
+    return os.path.join(runtime, "maxmixd-%d.lock" % os.getuid())
+
+
+def read_text(path):
+    """Contents of a small file, or an empty string if it cannot be read."""
+    try:
+        with open(path, encoding="ascii") as fh:
+            return fh.read().strip()
+    except (OSError, UnicodeDecodeError):
+        return ""
+
+
+def lock_holder_pid(path):
+    """pid the daemon holding the lock wrote into the lock file, or 0."""
+    try:
+        return int(read_text(path) or 0)
+    except ValueError:
+        return 0
+
+
+def stalled_serial_chips(sysfs="/sys"):
+    """MaxMix serial chips that are on the USB bus but have no port.
+
+    When the kernel driver fails to initialise the chip (seen at boot with a
+    CH340: "probe with driver ch341-uart failed with error -110") the device
+    stays enumerated but no /dev/ttyUSB* is ever created, so retrying cannot
+    find it. Returns [(ids, usb port)], e.g. [("1a86:7523", "1-2.2")].
+    """
+    try:
+        devices = [
+            name
+            for name in os.listdir(os.path.join(sysfs, "bus", "usb", "devices"))
+            if ":" not in name  # interfaces are "<device>:<config>.<iface>"
+        ]
+    except OSError:
+        return []
+    try:
+        ttys = os.listdir(os.path.join(sysfs, "class", "tty"))
+    except OSError:
+        ttys = []
+
+    # A USB device is named after its bus id ("1-2.2"), which is also the
+    # name of its directory in the path of every port it owns.
+    known = set(devices)
+    served = set()
+    for name in ttys:
+        port = os.path.realpath(os.path.join(sysfs, "class", "tty", name, "device"))
+        served.update(part for part in port.split(os.sep) if part in known)
+
+    stalled = []
+    for name in devices:
+        if name in served:
+            continue
+        device = os.path.join(sysfs, "bus", "usb", "devices", name)
+        vendor = read_text(os.path.join(device, "idVendor"))
+        product = read_text(os.path.join(device, "idProduct"))
+        if vendor not in SERIAL_CHIP_IDS:
+            continue
+        products = SERIAL_CHIP_IDS[vendor]
+        if products and product not in products:
+            continue
+        stalled.append(("%s:%s" % (vendor, product), name))
+    return stalled
+
+
+# ---------------------------------------------------------------------------
 # The daemon
 # ---------------------------------------------------------------------------
 
@@ -518,6 +618,84 @@ class MaxMixDaemon:
         self.next_pulse_poll = 0.0
         self.next_connect_attempt = 0.0
         self.permission_hint_shown = False
+        self.stall_count = 0
+        self.stall_hint_shown = False
+
+        self.instance_lock = None      # fd of the lock file once this daemon owns it
+        self.lock_unavailable = False  # lock file could not be created: run unprotected
+        self.blocked_by_pid = None     # daemon holding the lock, if any
+
+    # ------------------------------------------------------- single instance
+
+    def acquire_instance_lock(self):
+        """Try to become the only daemon of this user; True once this one is.
+
+        Two daemons on one port read each other's replies and both lose, so
+        the others wait (see wait_for_instance_lock). The kernel drops a
+        flock when its holder dies, so a crashed daemon never blocks the
+        next one.
+        """
+        if self.instance_lock is not None or self.lock_unavailable:
+            return True
+        path = instance_lock_path()
+        try:
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
+        except OSError as exc:
+            log.warning(
+                "Cannot open lock file %s (%s): running without single-instance protection",
+                path,
+                exc.strerror,
+            )
+            self.lock_unavailable = True
+            return True
+        if os.fstat(fd).st_uid != os.getuid():
+            os.close(fd)
+            log.warning(
+                "Lock file %s belongs to another user: running without single-instance protection",
+                path,
+            )
+            self.lock_unavailable = True
+            return True
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.blocked_by_pid = lock_holder_pid(path)
+            os.close(fd)
+            return False
+        self.instance_lock = fd
+        self.blocked_by_pid = None
+        try:
+            os.ftruncate(fd, 0)
+            os.write(fd, str(os.getpid()).encode("ascii"))
+        except OSError:
+            pass  # the pid is a courtesy for the next daemon's log line only
+        return True
+
+    def release_instance_lock(self):
+        if self.instance_lock is not None:
+            try:
+                os.close(self.instance_lock)  # closing the fd drops the flock
+            except OSError:
+                pass
+            self.instance_lock = None
+
+    def wait_for_instance_lock(self):
+        """Wait until no other daemon of this user is left; False if stopped."""
+        announced = False
+        while not self.acquire_instance_lock():
+            if self._stop:
+                return False
+            if not announced:
+                announced = True
+                log.warning(
+                    "Another MaxMix daemon is already running (pid %s); this one waits until "
+                    "it exits and then takes over. Ctrl-C to quit.",
+                    self.blocked_by_pid or "unknown",
+                )
+            time.sleep(RECONNECT_INTERVAL)
+        if announced:
+            log.info("The other MaxMix daemon has exited: taking over")
+        return True
 
     # ---------------------------------------------------------------- serial
 
@@ -562,6 +740,31 @@ class MaxMixDaemon:
             log.info("MaxMix connected on %s (firmware %s)", port, firmware)
             self.on_device_connected()
             return
+        self.check_stalled_chips()
+
+    def check_stalled_chips(self):
+        """Explain "no device" when the kernel never created the port."""
+        stalled = stalled_serial_chips()
+        if not stalled:
+            self.stall_count = 0
+            self.stall_hint_shown = False
+            return
+        self.stall_count += 1
+        if self.stall_count < STALL_WARN_ATTEMPTS or self.stall_hint_shown:
+            return
+        self.stall_hint_shown = True
+        for ids, port in stalled:
+            device = "/sys/bus/usb/devices/" + port
+            log.warning(
+                "The MaxMix serial chip (%s, USB port %s) is connected but has no serial port: "
+                "the kernel driver failed to initialise it (details: journalctl -k -b). Replug "
+                "the device, or try resetting its USB port: echo 0 | sudo tee %s/authorized && "
+                "echo 1 | sudo tee %s/authorized",
+                ids,
+                port,
+                device,
+                device,
+            )
 
     def handshake(self, port):
         """Open a port and perform the TEST handshake. Returns firmware string or None."""
@@ -970,22 +1173,27 @@ class MaxMixDaemon:
                 pass
 
         log.info("MaxMix daemon started (port: %s)", self.args.port or "auto-detect")
-        while not self._stop:
-            now = time.monotonic()
+        if not self.wait_for_instance_lock():
+            return 0
+        try:
+            while not self._stop:
+                now = time.monotonic()
 
-            if not self.connected:
-                self.try_connect(now)
-            else:
-                self.read_serial(now)
-                if self.connected and now - self.last_read > DEVICE_TIMEOUT:
-                    self.disconnect("timeout")
-                if self.connected:
-                    self.pulse_poll(now)
-                    self.maybe_write(now)
+                if not self.connected:
+                    self.try_connect(now)
+                else:
+                    self.read_serial(now)
+                    if self.connected and now - self.last_read > DEVICE_TIMEOUT:
+                        self.disconnect("timeout")
+                    if self.connected:
+                        self.pulse_poll(now)
+                        self.maybe_write(now)
 
-            time.sleep(TICK_INTERVAL)
+                time.sleep(TICK_INTERVAL)
 
-        self.disconnect("shutdown")
+            self.disconnect("shutdown")
+        finally:
+            self.release_instance_lock()
         return 0
 
 

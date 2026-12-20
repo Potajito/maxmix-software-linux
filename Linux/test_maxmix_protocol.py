@@ -13,7 +13,9 @@
 
 import os
 import select
+import shutil
 import sys
+import tempfile
 import threading
 import time
 
@@ -80,6 +82,11 @@ def main():
 
     master_fd, slave_fd = os.openpty()
     port = os.ttyname(slave_fd)
+
+    # A private lock file: the daemon under test must not wait for a maxmixd
+    # that happens to be running on this machine.
+    lock_dir = tempfile.mkdtemp(prefix="maxmix-protocol-test-")
+    os.environ["MAXMIX_LOCK_FILE"] = os.path.join(lock_dir, "maxmixd.lock")
 
     args = argparse.Namespace(
         port=port, mode="output", sleep_after=5, acceleration=60,
@@ -166,6 +173,7 @@ def main():
     finally:
         daemon.stop()
         thread.join(timeout=3)
+        shutil.rmtree(lock_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":

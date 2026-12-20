@@ -179,6 +179,11 @@ set `MODE:="0660"` and `GROUP:="dialout"` in that rule and add yourself
 to `dialout` (`sudo usermod -aG dialout $USER`, then verify membership
 with `getent group dialout` and log out/in).
 
+The same rule keeps ModemManager off the device (`ID_MM_DEVICE_IGNORE`).
+Otherwise ModemManager holds every new serial port closed for about 30 s
+after it appears — on each boot and each replug — and the daemon gets
+"Device or resource busy" for that time.
+
 ### From source (GUI)
 
 ```bash
@@ -228,6 +233,7 @@ journalctl --user -u maxmix.service -f   # follow logs
 .venv/bin/python test_maxmix_protocol.py
 .venv/bin/python test_maxmix_sessions.py
 .venv/bin/python test_maxmix_settings.py
+.venv/bin/python test_maxmix_startup.py
 ```
 
 The first spawns a fake firmware on a pseudo-terminal and verifies the
@@ -236,7 +242,9 @@ actually changes the default sink volume. The second unit-tests the
 session-list bookkeeping (e.g. the "wrong output after locking the screen"
 class of bug, when sinks vanish and come back with new indexes). The third
 unit-tests the settings file round-trip: GUI saves, daemon loads, flags
-override, corrupt values fall back.
+override, corrupt values fall back. The fourth unit-tests the daemon
+before it has a device: one daemon per user, and the diagnosis of a serial
+chip that never got its port.
 
 ## How it works
 
@@ -277,5 +285,20 @@ by process.
   changed `PulseVolumeInfo` to take fractions (0..1); the daemon already
   uses the new form.
 - **Arduino IDE serial monitor open?** Only one program can hold the port.
-- **GUI says device not found** — the CLI daemon is probably still running.
-  Stop it first (`systemctl --user stop maxmix.service` or Ctrl-C).
+- **No port for the device at all** — `lsusb` shows the CH340, but there is
+  no `/dev/ttyUSB*`: the kernel driver failed to initialise the chip at
+  boot (`journalctl -k -b` shows `probe with driver ch341-uart failed with
+  error -110`). No software can fix this by retrying. The daemon names the
+  USB port in its log; replug the device, or reset that port:
+  `echo 0 | sudo tee /sys/bus/usb/devices/<port>/authorized && echo 1 | sudo tee /sys/bus/usb/devices/<port>/authorized`.
+- **"Another MaxMix daemon is already running"** — one daemon per user.
+  The second one (the CLI, or the GUI with its built-in daemon) reports the
+  first one's pid and takes over as soon as it exits; stop the other one
+  with `kill <pid>` or `systemctl --user stop maxmix.service`. To run two
+  daemons for two devices, give each its own lock:
+  `MAXMIX_LOCK_FILE=/tmp/maxmixd-2.lock maxmix.py -p /dev/ttyUSB1`.
+- **GUI says another MaxMix daemon is running** — close the CLI daemon
+  (`systemctl --user stop maxmix.service` or Ctrl-C) and the GUI takes
+  over the device by itself. Until then its changes are only saved to the
+  settings file: they reach the device when the GUI takes over, or the
+  next time the other daemon starts.
